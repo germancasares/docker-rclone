@@ -8,6 +8,7 @@ FAIL_URL=${FAIL_URL:-${CHECK_URL:+$CHECK_URL/fail}}
 RETURN_CODE=
 RCLONE_PID=
 LOG_FILE=
+TEE_PID=
 
 # True if the rclone exit code is listed in SUCCESS_CODES (space-separated, default "0").
 is_success_code() {
@@ -40,22 +41,35 @@ report() {
   fi
 }
 
+# Waits until tee has written all of rclone's output to the log file, so HC_LOG sends the end of it.
+close_log() {
+  [ -z "$TEE_PID" ] && return 0
+  exec 8>&-
+  wait "$TEE_PID" 2>/dev/null || true
+  TEE_PID=
+}
+
 # Runs rclone in the background and waits, so a stop request is handled at once instead of after rclone ends.
+# With OUTPUT_LOG, tee copies rclone's output to the log file and to the container log.
 run_rclone() {
   local cmd="rclone $RCLONE_CMD $SYNC_SRC $SYNC_DEST $RCLONE_OPTS $SYNC_OPTS_ALL"
+  local redirect=
+  echo "INFO: Starting $cmd"
   if [ -n "$OUTPUT_LOG" ]; then
     LOG_FILE="/logs/$PRE_LOG_NAME$(date +%Y_%m_%d-%H_%M_%S).txt"
-    echo "INFO: Log file output to $LOG_FILE"
-    cmd="$cmd --log-file=$LOG_FILE"
+    echo "INFO: Log file output to $LOG_FILE and to the container log"
+    exec 8> >(tee -a "$LOG_FILE")
+    TEE_PID=$!
+    redirect=" >&8 2>&8"
   fi
-  echo "INFO: Starting $cmd"
-  eval "$cmd &"
+  eval "$cmd$redirect &"
   RCLONE_PID=$!
   set +e
   wait "$RCLONE_PID"
   RETURN_CODE=$?
   set -e
   RCLONE_PID=
+  close_log
   echo "INFO: $RCLONE_CMD finished with return code: $RETURN_CODE"
 }
 
@@ -66,6 +80,7 @@ abort() {
     kill -TERM "$RCLONE_PID" 2>/dev/null || true
     wait "$RCLONE_PID" 2>/dev/null || true
   fi
+  close_log
   report fail "Stopped at $(date) before the $RCLONE_CMD finished (CRON_ABORT)"
   exit 143
 }

@@ -80,6 +80,17 @@ run_once -e SYNC_SRC=/w/src -e SYNC_DEST=/w/dest1 -e CHECK_URL="$HC/ok" | tee "$
 [ "$(stat -c %u "$WORK/dest1/a.txt")" = 1001 ] || fail "the sync did not run as UID 1001"
 grep -qx "/ok/start" "$WORK/pings" && grep -qx "/ok" "$WORK/pings" || fail "start or success ping missing"
 
+echo "== 1b. with OUTPUT_LOG and HC_LOG, the rclone log goes to the file and to the container log"
+mkdir -p "$WORK/logs" && chmod 777 "$WORK/logs"
+run_once -v "$WORK/logs:/logs" -e SYNC_SRC=/w/src -e SYNC_DEST=/w/dest1b -e SYNC_OPTS=-v -e OUTPUT_LOG=1 -e HC_LOG=1 \
+  -e PRE_LOG_NAME=smoke_ -e CHECK_URL="$HC/log" | tee "$WORK/out1b"
+log=$(ls "$WORK"/logs/smoke_*.txt) || fail "no log file was written"
+grep -q "a.txt: Copied (new)" "$log" || fail "the log file has no rclone output"
+grep -q "a.txt: Copied (new)" "$WORK/out1b" || fail "the container log has no rclone output"
+grep -q "finished with return code: 0" "$WORK/out1b" || fail "the sync did not succeed"
+grep -qx "/log" "$WORK/pings" || fail "success ping missing"
+[ "$(stat -c %u "$log")" = 1001 ] || fail "the log file is not owned by UID 1001"
+
 echo "== 2. an empty source is skipped and reported as a failure"
 run_once -e SYNC_SRC=/w/empty -e SYNC_DEST=/w/dest1 -e CHECK_URL="$HC/empty" | tee "$WORK/out2"
 grep -q "Source directory is empty" "$WORK/out2" || fail "the empty source was not detected"
@@ -89,6 +100,7 @@ grep -qx "/empty/fail" "$WORK/pings" || fail "the empty source was not reported 
 echo "== 3. a slow boot sync: health check, run lock, CRON_ABORT, then cron keeps running"
 docker run -d --name "$NAME" --network host -v "$WORK/config:/config" -v "$WORK:/w" \
   -e UID=1001 -e GID=1001 -e SYNC_SRC=/w/src -e SYNC_DEST=/w/dest3 -e SYNC_OPTS="-v --bwlimit 20k" \
+  -v "$WORK/logs:/logs" -e OUTPUT_LOG=1 -e HC_LOG=1 -e PRE_LOG_NAME=slow_ \
   -e CRON="0 0 1 1 *" -e FORCE_SYNC=1 -e CHECK_URL="$HC/slow" "$IMAGE" >/dev/null
 wait_for 30 docker exec "$NAME" test -f /tmp/sync.pid || fail "the boot sync did not start"
 docker exec "$NAME" /healthcheck.sh || fail "unhealthy during the boot sync"
@@ -101,5 +113,8 @@ wait_for 30 docker exec "$NAME" pgrep -x crond || fail "crond did not start afte
 [ "$(docker inspect -f '{{.State.Running}}' "$NAME")" = true ] || fail "the container exited after the abort"
 docker exec "$NAME" /healthcheck.sh || fail "unhealthy while crond runs"
 docker exec "$NAME" test ! -f /tmp/sync.pid || fail "sync.pid was left behind"
+docker exec "$NAME" pgrep -x rclone >/dev/null && fail "rclone still runs after the abort"
+docker exec "$NAME" pgrep -x tee >/dev/null && fail "tee still runs after the abort"
+ls "$WORK"/logs/slow_*.txt >/dev/null || fail "the aborted sync wrote no log file"
 
 echo "== all smoke tests passed"

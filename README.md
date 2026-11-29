@@ -91,7 +91,7 @@ to your config folder to use it as above; the image doesn't contain it.
 | `FAIL_URL` | `CHECK_URL/fail` | URL for a failure. |
 | `HC_LOG` | | With `OUTPUT_LOG`, send the last 10 KB of the rclone log with the success or failure signal. |
 | `SUCCESS_CODES` | `0` | rclone exit codes counted as success, space-separated, for example `0 9`. |
-| `OUTPUT_LOG` | | Write each run's rclone log to `/logs/<PRE_LOG_NAME><date>.txt`. |
+| `OUTPUT_LOG` | | Also write each run's rclone log to `/logs/<PRE_LOG_NAME><date>.txt`. The rclone output is in the container log either way. |
 | `PRE_LOG_NAME` | | Text in front of each log file name. |
 | `ROTATE_LOG` | | Delete logs in `/logs` older than this many days. |
 | `RCLONE_DIR_CMD` | `ls` | How the source is checked for files: `ls` or `lsf`. |
