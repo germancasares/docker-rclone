@@ -27,6 +27,10 @@ ENV TZ=
 ENV UID=
 ENV GID=
 ENV SUCCESS_CODES="0"
+ENV VERIFY_CRON=
+ENV VERIFY_CMD=check
+ENV VERIFY_OPTS=
+ENV VERIFY_CHECK_URL=
 
 RUN apk --no-cache add bash wget dcron tzdata
 

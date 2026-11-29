@@ -55,18 +55,31 @@ else
   USER=$(whoami)
 fi
 
-# Re-write cron shortcut
-case "$(echo "$CRON" | tr '[:lower:]' '[:upper:]')" in
-    *@YEARLY* ) echo "INFO: Cron shortcut $CRON re-written to 0 0 1 1 *" && CRONS="0 0 1 1 *";;
-    *@ANNUALLY* ) echo "INFO: Cron shortcut $CRON re-written to 0 0 1 1 *" && CRONS="0 0 1 1 *";;
-    *@MONTHLY* ) echo "INFO: Cron shortcut $CRON re-written to 0 0 1 * *" && CRONS="0 0 1 * *";;
-    *@WEEKLY* ) echo "INFO: Cron shortcut $CRON re-written to 0 0 * * 0" && CRONS="0 0 * * 0";;
-    *@DAILY* ) echo "INFO: Cron shortcut $CRON re-written to 0 0 * * *" && CRONS="0 0 * * *";;
-    *@MIDNIGHT* ) echo "INFO: Cron shortcut $CRON re-written to 0 0 * * *" && CRONS="0 0 * * *";;
-    *@HOURLY* ) echo "INFO: Cron shortcut $CRON re-written to 0 * * * *" && CRONS="0 * * * *";;
-    *@* ) echo "WARNING: Cron shortcut $CRON is not supported. Stopping." && exit 1;;
-    * ) CRONS=$CRON;;
-esac
+# cron_schedule <name> <value>: the value, with an @daily-style shortcut rewritten to its schedule.
+cron_schedule() {
+  local value=$2 schedule
+  case "$(echo "$value" | tr '[:lower:]' '[:upper:]')" in
+    *@YEARLY* | *@ANNUALLY* ) schedule="0 0 1 1 *";;
+    *@MONTHLY* ) schedule="0 0 1 * *";;
+    *@WEEKLY* ) schedule="0 0 * * 0";;
+    *@DAILY* | *@MIDNIGHT* ) schedule="0 0 * * *";;
+    *@HOURLY* ) schedule="0 * * * *";;
+    *@* ) echo "WARNING: Cron shortcut $1=$value is not supported. Stopping." >&2; return 1;;
+    * ) echo "$value"; return 0;;
+  esac
+  echo "INFO: Cron shortcut $1=$value re-written to $schedule" >&2
+  echo "$schedule"
+}
+
+CRONS=$(cron_schedule CRON "$CRON")
+VERIFY_CRONS=$(cron_schedule VERIFY_CRON "$VERIFY_CRON")
+
+# Make sure the verify command is ok
+if [ -n "$VERIFY_CRONS" ] && [ "$VERIFY_CMD" != check ] && [ "$VERIFY_CMD" != cryptcheck ]
+then
+  echo "WARNING: VERIFY_CMD '$VERIFY_CMD' is not supported, please use check or cryptcheck. Stopping."
+  exit 1
+fi
 
 # Set time zone if passed in
 if [ ! -z "$TZ" ]
@@ -99,6 +112,7 @@ else
   if [ -z "$CRONS" ]
   then
     echo "INFO: No CRON setting found. Running sync once."
+    [ -n "$VERIFY_CRONS" ] && echo "WARNING: VERIFY_CRON needs CRON; no verify is scheduled"
     echo "INFO: Add CRON=\"0 0 * * *\" to perform sync every midnight"
     su "$USER" -c /sync.sh
   else
@@ -118,22 +132,27 @@ else
 
     # Setup cron schedule
     crontab -d
-    echo "$CRONS su $USER -c /sync.sh >>/tmp/sync.log 2>&1" > /tmp/crontab.tmp
+    # Job output goes straight to the container log (the stdout of PID 1, this script).
+    echo "$CRONS su $USER -c /sync.sh >>/proc/1/fd/1 2>&1" > /tmp/crontab.tmp
+    if [ -n "$VERIFY_CRONS" ]
+    then
+      echo "INFO: $VERIFY_CMD of $SYNC_DEST scheduled at $VERIFY_CRONS"
+      echo "$VERIFY_CRONS su $USER -c '/sync.sh verify' >>/proc/1/fd/1 2>&1" >> /tmp/crontab.tmp
+    fi
     if [ -z "$CRON_ABORT" ]
     then
       echo "INFO: Add CRON_ABORT=\"0 6 * * *\" to cancel outstanding sync at 6am"
     else
-      echo "$CRON_ABORT /sync-abort.sh >>/tmp/sync.log 2>&1" >> /tmp/crontab.tmp
+      echo "$CRON_ABORT /sync-abort.sh >>/proc/1/fd/1 2>&1" >> /tmp/crontab.tmp
     fi
     crontab /tmp/crontab.tmp
     rm /tmp/crontab.tmp
 
     # Start cron
     echo "INFO: Starting crond ..."
-    touch /tmp/sync.log
     touch /tmp/crond.log
     crond -b -l 0 -L /tmp/crond.log
     echo "INFO: crond started"
-    tail -F /tmp/crond.log /tmp/sync.log
+    tail -F /tmp/crond.log
   fi
 fi

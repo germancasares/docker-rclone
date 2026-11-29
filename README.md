@@ -23,6 +23,9 @@ ghcr.io/germancasares/docker-rclone:latest
 5. Runs `rclone <RCLONE_CMD> <SYNC_SRC> <SYNC_DEST> <RCLONE_OPTS> <SYNC_OPTS> <SYNC_OPTS_EVAL>`.
 6. Reports success or failure to healthchecks.io, by the exit code (see `SUCCESS_CODES`).
 
+With `VERIFY_CRON`, the container also checks on its own schedule that the destination still matches the source
+(see [Verify the backup](#verify-the-backup)). A verify takes the same lock, so it never overlaps a sync.
+
 `CRON_ABORT` stops a run that is still going (for example, so a sync doesn't use the bandwidth during the day). The
 stopped run is reported to healthchecks.io as a failure straight away.
 
@@ -96,7 +99,29 @@ to your config folder to use it as above; the image doesn't contain it.
 | `ROTATE_LOG` | | Delete logs in `/logs` older than this many days. |
 | `RCLONE_DIR_CMD` | `ls` | How the source is checked for files: `ls` or `lsf`. |
 | `RCLONE_DIR_CMD_DEPTH` | `-1` | `--max-depth` of that check. |
+| `VERIFY_CRON` | | Cron schedule to verify the destination, for example `0 10 1 * *` or `@monthly`. Needs `CRON`. |
+| `VERIFY_CMD` | `check` | `check`, or `cryptcheck` when `SYNC_DEST` is a crypt remote. |
+| `VERIFY_OPTS` | | Extra options for the verify only, for example `--one-way` for a `copy`. |
+| `VERIFY_CHECK_URL` | | healthchecks.io ping URL for the verify; use a separate check from `CHECK_URL`. |
 | `RCLONE_DIR_CHECK_SKIP` | | Set to skip the source check. *Use with caution:* an empty source then empties the destination. |
+
+## Verify the backup
+
+`VERIFY_CRON` runs `rclone <VERIFY_CMD> <SYNC_SRC> <SYNC_DEST> <RCLONE_OPTS> <SYNC_OPTS> <VERIFY_OPTS>`, so it uses the
+same filters as the sync. It fails, and reports to `VERIFY_CHECK_URL`, when a file differs or is missing on either
+side; the log lists those files. With `OUTPUT_LOG` the log is `/logs/<PRE_LOG_NAME>verify_<date>.txt`.
+
+- `check` compares sizes and hashes. When the two sides have no hash in common it compares only sizes; add
+  `VERIFY_OPTS=--download` to compare the contents (this downloads every file).
+- `cryptcheck` is for a [crypt](https://rclone.org/crypt/) destination, where the provider only has the encrypted
+  files. It reads each local file and only the first 32 bytes of each remote file, then compares the hash of the
+  encrypted file with the one the provider stores.
+
+A verify runs like a sync: an empty source is skipped and reported, `CRON_ABORT` stops it, and a verify that starts
+while a sync runs is skipped. Schedule it after `CRON_ABORT`, for example `0 10 1 * *`.
+
+A file changed since the last sync is reported as different, so a verify right after the sync gives the fewest
+false alarms.
 
 ## Health check
 

@@ -105,7 +105,7 @@ docker run -d --name "$NAME" --network host -v "$WORK/config:/config" -v "$WORK:
 wait_for 30 docker exec "$NAME" test -f /tmp/sync.pid || fail "the boot sync did not start"
 docker exec "$NAME" /healthcheck.sh || fail "unhealthy during the boot sync"
 docker exec -u 1001 "$NAME" /sync.sh | tee "$WORK/out3"
-grep -q "is still running" "$WORK/out3" || fail "a second sync was not blocked by the lock"
+grep -q "previous run is still going" "$WORK/out3" || fail "a second sync was not blocked by the lock"
 docker exec "$NAME" /sync-abort.sh
 wait_for 30 grep -qx "/slow/fail" "$WORK/pings" || fail "the abort was not reported as a failure"
 docker logs "$NAME" 2>&1 | grep -q "Stop requested" || fail "sync.sh did not handle the stop"
@@ -116,5 +116,60 @@ docker exec "$NAME" test ! -f /tmp/sync.pid || fail "sync.pid was left behind"
 docker exec "$NAME" pgrep -x rclone >/dev/null && fail "rclone still runs after the abort"
 docker exec "$NAME" pgrep -x tee >/dev/null && fail "tee still runs after the abort"
 ls "$WORK"/logs/slow_*.txt >/dev/null || fail "the aborted sync wrote no log file"
+
+echo "== 4. VERIFY_CRON: check and cryptcheck pass on a fresh backup and fail on a damaged one"
+docker rm -f "$NAME" >/dev/null
+# A crypt remote over a local folder, like a crypt remote over a cloud one.
+pass=$(docker run --rm --entrypoint rclone "$IMAGE" obscure smoke-password)
+cat >"$WORK/config/rclone/rclone.conf" <<CONF
+[enc]
+type = crypt
+remote = /w/encdest
+password = $pass
+CONF
+echo '*.tmp' >"$WORK/config/rclone/exclude.txt"
+echo skip >"$WORK/src/skip.tmp"
+docker run -d --name "$NAME" --network host -v "$WORK/config:/config" -v "$WORK:/w" -v "$WORK/logs:/logs" \
+  -e UID=1001 -e GID=1001 -e SYNC_SRC=/w/src -e SYNC_DEST=enc:/Music \
+  -e SYNC_OPTS="--exclude-from /config/rclone/exclude.txt --delete-excluded --max-delete 500 -v" \
+  -e CRON="0 0 1 1 *" -e FORCE_SYNC=1 -e VERIFY_CRON=@monthly -e VERIFY_CMD=cryptcheck \
+  -e VERIFY_CHECK_URL="$HC/verify" -e OUTPUT_LOG=1 -e PRE_LOG_NAME=enc_ "$IMAGE" >/dev/null
+wait_for 30 docker exec "$NAME" pgrep -x crond || fail "crond did not start"
+docker exec "$NAME" crontab -l | tee "$WORK/crontab"
+grep -qF "0 0 1 * * su sync-u1001 -c '/sync.sh verify' >>/proc/1/fd/1 2>&1" "$WORK/crontab" || fail "the verify is not scheduled"
+grep -qF "0 0 1 1 * su sync-u1001 -c /sync.sh >>/proc/1/fd/1 2>&1" "$WORK/crontab" || fail "the sync is not scheduled"
+docker exec "$NAME" sh -c 'echo cron-output-marker >>/proc/1/fd/1'
+wait_for 10 sh -c "docker logs $NAME 2>&1 | grep -q cron-output-marker" || fail "cron output does not reach the container log"
+docker exec "$NAME" test ! -e /tmp/sync.log || fail "/tmp/sync.log is still created"
+
+docker exec -u 1001 "$NAME" /sync.sh verify | tee "$WORK/out4a" || true
+grep -q "cryptcheck finished with return code: 0" "$WORK/out4a" || fail "cryptcheck failed on a fresh backup"
+grep -qx "/verify" "$WORK/pings" || fail "verify success ping missing"
+ls "$WORK"/logs/enc_verify_*.txt >/dev/null || fail "the verify wrote no log file"
+
+# Damage one encrypted file: same size, so only the hash comparison can catch it.
+docker exec -u 1001 "$NAME" sh -c 'f=$(find /w/encdest -type f -size +1000k | head -n 1) &&
+  printf X | dd of="$f" bs=1 seek=100000 conv=notrunc 2>/dev/null' || fail "could not damage an encrypted file"
+docker exec -u 1001 "$NAME" /sync.sh verify | tee "$WORK/out4b" || true
+grep -q "cryptcheck finished with return code: 1" "$WORK/out4b" || fail "cryptcheck did not catch the damaged file"
+grep -qx "/verify/fail" "$WORK/pings" || fail "the failed verify was not reported"
+
+echo "== 5. VERIFY_CMD=check on a plain destination"
+docker rm -f "$NAME" >/dev/null
+docker run -d --name "$NAME" --network host -v "$WORK/config:/config" -v "$WORK:/w" \
+  -e UID=1001 -e GID=1001 -e SYNC_SRC=/w/src -e SYNC_DEST=/w/dest5 -e CRON="0 0 1 1 *" -e FORCE_SYNC=1 \
+  -e VERIFY_CRON="0 10 1 * *" -e VERIFY_CHECK_URL="$HC/plain" "$IMAGE" >/dev/null
+wait_for 30 docker exec "$NAME" pgrep -x crond || fail "crond did not start"
+docker exec -u 1001 "$NAME" /sync.sh verify | tee "$WORK/out5a"
+grep -q "check finished with return code: 0" "$WORK/out5a" || fail "check failed on a fresh backup"
+docker exec -u 1001 "$NAME" sh -c 'echo changed >/w/dest5/a.txt'
+docker exec -u 1001 "$NAME" /sync.sh verify | tee "$WORK/out5b" || true
+grep -q "check finished with return code: 1" "$WORK/out5b" || fail "check did not catch the changed file"
+grep -qx "/plain/fail" "$WORK/pings" || fail "the failed check was not reported"
+
+echo "== 6. an unsupported VERIFY_CMD stops the container"
+docker run --rm -v "$WORK/config:/config" -e SYNC_SRC=/w/src -e SYNC_DEST=/w/x -e CRON=@daily \
+  -e VERIFY_CRON=@monthly -e VERIFY_CMD=bogus "$IMAGE" >"$WORK/out6" 2>&1 && fail "VERIFY_CMD=bogus was accepted" || true
+grep -q "VERIFY_CMD 'bogus' is not supported" "$WORK/out6" || fail "no message for an unsupported VERIFY_CMD"
 
 echo "== all smoke tests passed"

@@ -1,10 +1,23 @@
 #!/bin/bash
 # One rclone sync/copy/move run, started by cron, by FORCE_SYNC at boot, or once when there is no CRON.
-# With CHECK_URL it reports to healthchecks.io: start, then success or failure. A stop (CRON_ABORT) reports a failure.
+# `sync.sh verify` (VERIFY_CRON) instead compares the source with the destination: rclone check or cryptcheck.
+# With CHECK_URL (VERIFY_CHECK_URL for a verify) it reports to healthchecks.io: start, then success or failure.
+# A stop (CRON_ABORT) reports a failure.
 
 set -e
 
-FAIL_URL=${FAIL_URL:-${CHECK_URL:+$CHECK_URL/fail}}
+MODE=${1:-sync}
+if [ "$MODE" = verify ]; then
+  JOB=$VERIFY_CMD
+  CHECK_URL=$VERIFY_CHECK_URL
+  FAIL_URL=${VERIFY_CHECK_URL:+$VERIFY_CHECK_URL/fail}
+  SUCCESS_CODES=0  # check and cryptcheck exit with 1 when a file differs or is missing
+  LOG_TAG=verify_
+else
+  JOB=$RCLONE_CMD
+  FAIL_URL=${FAIL_URL:-${CHECK_URL:+$CHECK_URL/fail}}
+  LOG_TAG=
+fi
 RETURN_CODE=
 RCLONE_PID=
 LOG_FILE=
@@ -52,11 +65,14 @@ close_log() {
 # Runs rclone in the background and waits, so a stop request is handled at once instead of after rclone ends.
 # With OUTPUT_LOG, tee copies rclone's output to the log file and to the container log.
 run_rclone() {
-  local cmd="rclone $RCLONE_CMD $SYNC_SRC $SYNC_DEST $RCLONE_OPTS $SYNC_OPTS_ALL"
+  local cmd="rclone $JOB $SYNC_SRC $SYNC_DEST $RCLONE_OPTS $SYNC_OPTS_ALL"
+  if [ "$MODE" = verify ]; then
+    cmd="$cmd $VERIFY_OPTS"
+  fi
   local redirect=
   echo "INFO: Starting $cmd"
   if [ -n "$OUTPUT_LOG" ]; then
-    LOG_FILE="/logs/$PRE_LOG_NAME$(date +%Y_%m_%d-%H_%M_%S).txt"
+    LOG_FILE="/logs/$PRE_LOG_NAME$LOG_TAG$(date +%Y_%m_%d-%H_%M_%S).txt"
     echo "INFO: Log file output to $LOG_FILE and to the container log"
     exec 8> >(tee -a "$LOG_FILE")
     TEE_PID=$!
@@ -70,7 +86,7 @@ run_rclone() {
   set -e
   RCLONE_PID=
   close_log
-  echo "INFO: $RCLONE_CMD finished with return code: $RETURN_CODE"
+  echo "INFO: $JOB finished with return code: $RETURN_CODE"
 }
 
 # CRON_ABORT (sync-abort.sh) sends TERM: stop rclone, report the abort, and exit.
@@ -81,16 +97,18 @@ abort() {
     wait "$RCLONE_PID" 2>/dev/null || true
   fi
   close_log
-  report fail "Stopped at $(date) before the $RCLONE_CMD finished (CRON_ABORT)"
+  report fail "Stopped at $(date) before the $JOB finished (CRON_ABORT)"
   exit 143
 }
 
-echo "INFO: Starting sync.sh pid $$ $(date)"
+echo "INFO: Starting sync.sh $MODE pid $$ $(date)"
 
 # One run at a time. The lock is held until this script and the rclone it starts have both exited.
 exec 9>>/tmp/sync.lock
 if ! flock -n 9; then
-  echo "WARNING: A previous $RCLONE_CMD is still running. Skipping new $RCLONE_CMD command."
+  echo "WARNING: A previous run is still going. Skipping this $JOB."
+  # A skipped verify is reported: it runs rarely, so a silent skip would hide a whole month.
+  [ "$MODE" = verify ] && report fail "Skipped: a sync was still running"
   exit 0
 fi
 
@@ -128,16 +146,16 @@ else
     echo "INFO: Source directory is not empty and can be processed without clear loss of data"
     run_rclone
   else
-    echo "WARNING: Source directory is empty or unreadable. Skipping $RCLONE_CMD command."
+    echo "WARNING: Source directory is empty or unreadable. Skipping $JOB command."
     RETURN_CODE=empty
   fi
 fi
 
 # Wrap up the healthchecks.io call with a complete or failure signal
 if [ -z "$CHECK_URL" ]; then
-  echo "INFO: Define CHECK_URL with https://healthchecks.io to monitor $RCLONE_CMD job"
+  echo "INFO: Define CHECK_URL with https://healthchecks.io to monitor $JOB job"
 elif [ "$RETURN_CODE" = empty ]; then
-  report fail "Source directory is empty or unreadable; nothing was synced"
+  report fail "Source directory is empty or unreadable; the $JOB did not run"
 elif is_success_code "$RETURN_CODE"; then
   report success "SUCCESS"
 else
